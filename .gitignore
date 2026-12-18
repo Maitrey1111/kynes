@@ -1,0 +1,30 @@
+# Python packaging & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Testing & linters
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local kynes workflow state
+.kynes/
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
