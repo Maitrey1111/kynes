@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 CLI_NAME = "kynes"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 HIDDEN_DIR_NAME = f".{CLI_NAME}"
 CURRENT_FILE = "CURRENT"
