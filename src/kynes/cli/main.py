@@ -78,6 +78,19 @@ def _execute(
             _emit_json({"ok": False, "command": command_name, "error": exc.to_dict()})
         else:
             cli_ctx.console.print(f"[red]Error ({exc.code}):[/red] {exc.message}")
+            issues = exc.details.get("issues", [])
+            for issue in issues:
+                cli_ctx.console.print(
+                    f"  [red]- {issue.get('field')}:[/red] {issue.get('message')} "
+                    f"[dim](expected: {issue.get('expected')}; got: {issue.get('got')})[/dim]"
+                )
+                suggestion = issue.get("suggestion", "")
+                if suggestion:
+                    cli_ctx.console.print("    [yellow]Try:[/yellow]")
+                    for line in suggestion.splitlines():
+                        cli_ctx.console.print(f"      [cyan]{line}[/cyan]")
+            for warn in exc.details.get("warnings", []):
+                cli_ctx.console.print(f"  [yellow]! Warning:[/yellow] {warn}")
             verdicts = exc.details.get("verdicts", [])
             for v in verdicts:
                 if not v.get("passed"):
@@ -208,34 +221,91 @@ def diff_cmd(cli_ctx: CliContext, pipeline_only: bool, sub_json: bool) -> None:
 
 @cli.command("history")
 @click.argument("checkpoint_id", required=False, default=None)
-@click.option("-n", "--limit", default=20, show_default=True, type=int, help="Max checkpoints to display.")
+@click.option("-n", "--limit", default=20, show_default=True, type=int, help="Max checkpoints per page.")
+@click.option("--offset", default=0, show_default=True, type=int, help="Number of newest checkpoints to skip.")
+@click.option("--all", "show_all", is_flag=True, default=False, help="Show all checkpoints without paging.")
 @json_option
 @click.pass_obj
-# INFO: Display Git-style checkpoint history and gate-script verdicts.
-def history_cmd(cli_ctx: CliContext, checkpoint_id: str | None, limit: int, sub_json: bool) -> None:
-    """View auto-checkpoints and gate-script verdicts."""
+# INFO: Display Git-style checkpoint history and gate-script verdicts (newest first).
+def history_cmd(
+    cli_ctx: CliContext,
+    checkpoint_id: str | None,
+    limit: int,
+    offset: int,
+    show_all: bool,
+    sub_json: bool,
+) -> None:
+    """View auto-checkpoints and gate-script verdicts (newest first)."""
+    use_json = cli_ctx.json_mode or sub_json
+    if checkpoint_id is not None or use_json or not sys.stdin.isatty():
+        eff_limit = 0 if show_all else limit
+        _execute(
+            cli_ctx,
+            "history",
+            lambda: _open(cli_ctx).history(checkpoint_id, limit=eff_limit, offset=offset),
+            lambda data: render_history(cli_ctx.console, data),
+            audit_engine=lambda: _open(cli_ctx),
+            sub_json=sub_json,
+        )
+        return
+
+    # Interactive TTY pager: git-log style scroll (Enter/Space for older entries, q to quit).
+    def run_paged() -> dict[str, Any]:
+        page = _open(cli_ctx).history(None, limit=0, offset=offset)
+        if not page.get("entries"):
+            render_history(cli_ctx.console, page)
+            return page
+        with cli_ctx.console.pager(styles=True):
+            render_history(cli_ctx.console, page)
+        return page
+
     _execute(
         cli_ctx,
         "history",
-        lambda: _open(cli_ctx).history(checkpoint_id, limit=limit),
-        lambda data: render_history(cli_ctx.console, data),
+        run_paged,
+        lambda _data: None,
         audit_engine=lambda: _open(cli_ctx),
         sub_json=sub_json,
     )
 
 
 @cli.command("audit")
-@click.option("-n", "--limit", default=50, show_default=True, type=int, help="Max audit records.")
+@click.option("-n", "--limit", default=50, show_default=True, type=int, help="Max audit records per page.")
+@click.option("--offset", default=0, show_default=True, type=int, help="Number of newest records to skip.")
+@click.option("--all", "show_all", is_flag=True, default=False, help="Show all audit records without paging.")
 @json_option
 @click.pass_obj
-# INFO: View append-only ledger of all past CLI commands run.
-def audit_cmd(cli_ctx: CliContext, limit: int, sub_json: bool) -> None:
-    """View raw past CLI commands ledger."""
+# INFO: View append-only ledger of all past CLI commands run (newest first).
+def audit_cmd(cli_ctx: CliContext, limit: int, offset: int, show_all: bool, sub_json: bool) -> None:
+    """View raw past CLI commands ledger (newest first)."""
+    use_json = cli_ctx.json_mode or sub_json
+    if use_json or not sys.stdin.isatty():
+        eff_limit = 0 if show_all else limit
+        _execute(
+            cli_ctx,
+            "audit",
+            lambda: _open(cli_ctx).audit(limit=eff_limit, offset=offset),
+            lambda data: render_audit(cli_ctx.console, data),
+            audit_engine=lambda: _open(cli_ctx),
+            sub_json=sub_json,
+        )
+        return
+
+    # Interactive TTY pager: git-log style scroll (Enter/Space for older entries, q to quit).
+    def run_paged() -> dict[str, Any]:
+        page = _open(cli_ctx).audit(limit=0, offset=offset)
+        if not page.get("events"):
+            render_audit(cli_ctx.console, page)
+            return page
+        with cli_ctx.console.pager(styles=True):
+            render_audit(cli_ctx.console, page)
+        return page
+
     _execute(
         cli_ctx,
         "audit",
-        lambda: _open(cli_ctx).audit(limit=limit),
-        lambda data: render_audit(cli_ctx.console, data),
+        run_paged,
+        lambda _data: None,
         audit_engine=lambda: _open(cli_ctx),
         sub_json=sub_json,
     )
@@ -257,7 +327,7 @@ def rollback_cmd(cli_ctx: CliContext, checkpoint_id: str, sub_json: bool) -> Non
         )
         if data.get("pipeline_differs_from_checkpoint"):
             cli_ctx.console.print(
-                "[yellow]Note:[/yellow] pipeline.yml differs from that checkpoint. Run 'kynes pipeline apply' to map or continue on current pipeline.yml."
+                "[yellow]Note:[/yellow] pipeline.yml differs from that checkpoint. Run 'kynes pipeline apply' to choose a strategy (reset, revert, overlap, or refresh)."
             )
 
     _execute(
@@ -413,9 +483,15 @@ def step_inspect_cmd(cli_ctx: CliContext, step_id: str, sub_json: bool) -> None:
         cli_ctx.console.print(f"[bold cyan]{data['phase']}/{data['id']}[/bold cyan] - {data['title']} ({data['status']})")
         if data.get("instructions"):
             cli_ctx.console.print(f"Instructions: {data['instructions']}")
-        for art in data.get("required_artifacts", []):
+        for agent in data.get("agents", []):
+            state = "[green]present[/green]" if agent["exists"] else "[yellow]missing[/yellow]"
+            cli_ctx.console.print(f"  Agent: {agent['path']} ({state})")
+        for skill in data.get("skills", []):
+            state = "[green]present[/green]" if skill["exists"] else "[yellow]missing[/yellow]"
+            cli_ctx.console.print(f"  Skill: {skill['path']} ({state})")
+        for art in data.get("exit_required_files", []):
             state = "[green]present[/green]" if art["exists"] else "[yellow]missing[/yellow]"
-            cli_ctx.console.print(f"  Deliverable: {art['path']} ({state})")
+            cli_ctx.console.print(f"  Required File: {art['path']} ({state})")
         for note in data.get("notes", []):
             cli_ctx.console.print(f"  Note \\[{note['timestamp']}]: {note['text']}")
 
@@ -544,8 +620,38 @@ def pipeline_use_cmd(cli_ctx: CliContext, workflow: str, sub_json: bool) -> None
     )
 
 
+@pipeline_group.command("validate")
+@json_option
+@click.pass_obj
+# INFO: Validate pipeline.yml schema types, paths, and unknown-key warnings.
+def pipeline_validate_cmd(cli_ctx: CliContext, sub_json: bool) -> None:
+    """Validate pipeline.yml schema and report actionable suggestions."""
+
+    # INFO: Render validation success and any non-blocking warnings.
+    def render(data: dict[str, Any]) -> None:
+        cli_ctx.console.print(
+            f"[green]Valid pipeline.yml[/green] ({data['pipeline_file']}, phases={len(data['phases'])})."
+        )
+        for warn in data.get("warnings", []):
+            cli_ctx.console.print(f"  [yellow]! Warning:[/yellow] {warn}")
+
+    _execute(
+        cli_ctx,
+        "pipeline.validate",
+        lambda: _open(cli_ctx).pipeline_validate(),
+        render,
+        audit_engine=lambda: _open(cli_ctx),
+        sub_json=sub_json,
+    )
+
+
 @pipeline_group.command("apply")
-@click.option("--strategy", type=click.Choice(["follow", "keep", "map"], case_sensitive=False), default=None, help="Migration strategy for modified pipeline.yml.")
+@click.option(
+    "--strategy",
+    type=click.Choice(["reset", "revert", "overlap", "refresh"], case_sensitive=False),
+    default=None,
+    help="Migration strategy for modified pipeline.yml.",
+)
 @json_option
 @click.pass_obj
 # INFO: Apply or resolve edits made to pipeline.yml.
@@ -561,16 +667,25 @@ def pipeline_apply_cmd(cli_ctx: CliContext, strategy: str | None, sub_json: bool
         )
         return click.prompt(
             "Choose action",
-            type=click.Choice(["follow", "keep", "map"], case_sensitive=False),
-            default="follow",
+            type=click.Choice(["reset", "revert", "overlap", "refresh"], case_sensitive=False),
+            default="revert",
         )
 
-    # INFO: Render pipeline apply summary.
+    # INFO: Render pipeline apply summary, notices, and any non-blocking warnings.
     def render(data: dict[str, Any]) -> None:
         if not data["changed"]:
             cli_ctx.console.print("[green]pipeline.yml is already up to date.[/green]")
         else:
             cli_ctx.console.print(f"[green]Applied pipeline.yml[/green] (strategy={data['strategy']}).")
+            removed = data.get("removed_phase_folders", [])
+            if removed:
+                cli_ctx.console.print(
+                    f"  [dim]Removed orphaned phase folder(s):[/dim] {', '.join(removed)}"
+                )
+            if data.get("notice"):
+                cli_ctx.console.print(f"  [bold yellow]Note:[/bold yellow] {data['notice']}")
+        for warn in data.get("warnings", []):
+            cli_ctx.console.print(f"  [yellow]! Warning:[/yellow] {warn}")
 
     _execute(
         cli_ctx,
@@ -580,66 +695,6 @@ def pipeline_apply_cmd(cli_ctx: CliContext, strategy: str | None, sub_json: bool
             choose_fn=None if (use_json or not sys.stdin.isatty()) else interactive_choose,
         ),
         render,
-        audit_engine=lambda: _open(cli_ctx),
-        sub_json=sub_json,
-    )
-
-
-@cli.group("config")
-# INFO: Group for workflow configuration settings.
-def config_group() -> None:
-    """Read and update active workflow configuration."""
-
-
-@config_group.command("list")
-@json_option
-@click.pass_obj
-# INFO: List all configuration settings for the active workflow.
-def config_list_cmd(cli_ctx: CliContext, sub_json: bool) -> None:
-    """List configuration values."""
-    _execute(
-        cli_ctx,
-        "config.list",
-        lambda: _open(cli_ctx).config_list(),
-        lambda data: cli_ctx.console.print(data["config"]),
-        audit_engine=lambda: _open(cli_ctx),
-        sub_json=sub_json,
-    )
-
-
-@config_group.command("get")
-@click.argument("key")
-@json_option
-@click.pass_obj
-# INFO: Read one configuration setting by key.
-def config_get_cmd(cli_ctx: CliContext, key: str, sub_json: bool) -> None:
-    """Read a configuration key."""
-    _execute(
-        cli_ctx,
-        "config.get",
-        lambda: _open(cli_ctx).config_get(key),
-        lambda data: cli_ctx.console.print(f"{data['key']} = {data['value']}"),
-        audit_engine=lambda: _open(cli_ctx),
-        sub_json=sub_json,
-    )
-
-
-@config_group.command("set")
-@click.argument("key")
-@click.argument("value")
-@json_option
-@click.pass_obj
-# INFO: Update a configuration key (auto-migrates files when docs_dir changes).
-def config_set_cmd(cli_ctx: CliContext, key: str, value: str, sub_json: bool) -> None:
-    """Set a configuration key."""
-    _execute(
-        cli_ctx,
-        "config.set",
-        lambda: _open(cli_ctx).config_set(key, value),
-        lambda data: cli_ctx.console.print(
-            f"[green]Updated[/green] {data['key']} = {data['value']}"
-            + (f" (migrated {len(data['moved_files'])} file(s))" if data["moved_files"] else "")
-        ),
         audit_engine=lambda: _open(cli_ctx),
         sub_json=sub_json,
     )

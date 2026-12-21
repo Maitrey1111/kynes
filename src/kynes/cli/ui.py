@@ -46,16 +46,43 @@ def render_init(console: Console, data: dict[str, Any]) -> None:
         console.print(f"[yellow]! Prerequisite reminder:[/yellow] {warn}")
 
 
-# INFO: Render status summary table, steps, missing inputs, and gate readiness.
+# INFO: Render overall pipeline progress, active phase steps, missing inputs, and gate readiness.
 def render_status(console: Console, data: dict[str, Any]) -> None:
     render_header(console, data["workflow"], data["active_phase"], stale=data["stale"])
     console.print(f"[dim]Using pipeline: {data['pipeline_file']} (checkpoint {data['head_checkpoint']})[/dim]")
+
+    phases = data.get("phases", [])
+    if phases:
+        p_done = data.get("phases_completed", 0)
+        p_total = data.get("phases_total", len(phases))
+        p_table = Table(
+            title=f"Pipeline Progress ({p_done}/{p_total} phases completed)",
+            box=box.ROUNDED,
+            show_lines=False,
+        )
+        p_table.add_column("Phase", style="cyan", no_wrap=True)
+        p_table.add_column("Title")
+        p_table.add_column("Status", no_wrap=True)
+        p_table.add_column("Steps", no_wrap=True)
+        p_table.add_column("Stale", no_wrap=True)
+        for ph in phases:
+            marker = "* " if ph["active"] else "  "
+            pst = ph["status"]
+            p_color = {"completed": "green", "in_progress": "yellow"}.get(pst, "dim")
+            p_table.add_row(
+                f"{marker}{ph['id']}",
+                ph["title"],
+                f"[{p_color}]{pst}[/{p_color}]",
+                f"{ph['steps_done']}/{ph['steps_total']}",
+                "[yellow]yes[/yellow]" if ph["stale"] else "no",
+            )
+        console.print(p_table)
 
     if data.get("pipeline_complete"):
         console.print(Panel("[bold green]Pipeline complete — all phases sealed.[/bold green]", box=box.ROUNDED))
         return
 
-    table = Table(title="Active Phase Steps", box=box.ROUNDED, show_lines=False)
+    table = Table(title=f"Active Phase Steps ({data['active_phase']})", box=box.ROUNDED, show_lines=False)
     table.add_column("Step", style="cyan", no_wrap=True)
     table.add_column("Title")
     table.add_column("Required", no_wrap=True)
@@ -99,6 +126,16 @@ def render_next(console: Console, data: dict[str, Any]) -> None:
         console.print(f"\n[bold]Current Step:[/bold] [cyan]{step['id']}[/cyan] ({step['status']})")
         if step.get("instructions"):
             console.print(f"[bold]Instructions:[/bold] {step['instructions']}")
+        if step.get("agents"):
+            console.print("[bold]Agents:[/bold]")
+            for agent in step["agents"]:
+                flag = "[green]OK[/green]" if agent["exists"] else "[yellow]MISSING[/yellow]"
+                console.print(f"  - {agent['path']} ({flag})")
+        if step.get("skills"):
+            console.print("[bold]Skills:[/bold]")
+            for skill in step["skills"]:
+                flag = "[green]OK[/green]" if skill["exists"] else "[yellow]MISSING[/yellow]"
+                console.print(f"  - {skill['path']} ({flag})")
         for note in step.get("notes", []):
             console.print(f"  [yellow]Note:[/yellow] {note['text']}")
     if data.get("allowed_inputs"):
@@ -202,7 +239,7 @@ def render_audit(console: Console, data: dict[str, Any]) -> None:
     table.add_column("Command", style="cyan", no_wrap=True)
     table.add_column("Outcome", no_wrap=True)
     table.add_column("Summary")
-    for ev in reversed(events):
+    for ev in events:
         outcome = "[green]OK[/green]" if ev["ok"] else "[red]FAIL[/red]"
         table.add_row(ev["timestamp"], ev["command"], outcome, ev.get("summary", ""))
     console.print(table)

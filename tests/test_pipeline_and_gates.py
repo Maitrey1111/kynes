@@ -8,12 +8,13 @@ from pathlib import Path
 
 from kynes.core.gatekeeper import evaluate_entry_gate, evaluate_exit_gate, tail_lines
 from kynes.core.pipeline import (
+    FileSpec,
     GateSpec,
-    InputSpec,
     SchemaRule,
     default_pipeline_yaml,
     diff_pipelines,
     parse_pipeline_yaml,
+    parse_pipeline_yaml_with_warnings,
 )
 from kynes.core.utils import safe_rel_path, validate_slug
 from kynes.errors import ValidationError
@@ -46,8 +47,8 @@ class PipelineAndGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             docs_root = Path(tmp)
             gate = GateSpec(
-                required_inputs=[
-                    InputSpec(path="inputs/business-domain.md", description="Business rules")
+                required_files=[
+                    FileSpec(path="inputs/business-domain.md", description="Business rules")
                 ]
             )
             ok, verdicts = evaluate_entry_gate(
@@ -78,9 +79,9 @@ class PipelineAndGateTests(unittest.TestCase):
             self.assertNotIn("line-0\n", tail_lines(long_out))
 
             gate = GateSpec(
-                required_artifacts=["plan/spec.json"],
+                required_files=[FileSpec(path="plan/spec.json")],
                 schema_valid=[SchemaRule(path="plan/spec.json", format="json", required_keys=["title"])],
-                verify_scripts=['python -c "import sys; print(\'fail-detail\'); sys.exit(1)"'],
+                scripts=['python -c "import sys; print(\'fail-detail\'); sys.exit(1)"'],
             )
             ok, verdicts = evaluate_exit_gate(
                 target="plan",
@@ -117,3 +118,63 @@ phases:
         self.assertEqual(diff["added_phases"], ["verify"])
         self.assertEqual(diff["removed_phases"], ["build"])
         self.assertEqual(diff["overlapping_phases"], ["plan"])
+
+    # INFO: Verify strict single-pass schema validation emits template suggestions instead of char iteration.
+    def test_strict_validation_collects_all_issues_with_suggestions(self) -> None:
+        bad_yml = """
+version: "one"
+name: demo
+phases:
+  - id: construction
+    title: Construction
+    instructions:
+      - step 1
+      - step 2
+    exit_gate:
+      required_files: construction/design.md
+      scripts: pytest -q
+    steps:
+      - id: build
+        title: Build
+        required: "false"
+        agents: agents/dev.md
+        skills: skills/python.md
+"""
+        with self.assertRaises(ValidationError) as ctx:
+            parse_pipeline_yaml(bad_yml)
+        issues = ctx.exception.details.get("issues", [])
+        fields = {item["field"] for item in issues}
+        self.assertIn("version", fields)
+        self.assertIn("phases[construction].instructions", fields)
+        self.assertIn("phases[construction].exit_gate.required_files", fields)
+        self.assertIn("phases[construction].exit_gate.scripts", fields)
+        self.assertIn("phases[construction].steps[build].required", fields)
+        self.assertIn("phases[construction].steps[build].agents", fields)
+        self.assertIn("phases[construction].steps[build].skills", fields)
+        req_issue = next(i for i in issues if i["field"].endswith("exit_gate.required_files"))
+        self.assertIn("- construction/design.md", req_issue["suggestion"])
+        self.assertNotIn("Absolute paths", req_issue["message"])
+
+    # INFO: Verify unknown and renamed keys emit non-blocking warnings with hints.
+    def test_unknown_and_renamed_keys_warn_only(self) -> None:
+        yml = """
+version: 1
+name: warn-test
+extra_top: true
+phases:
+  - id: plan
+    title: Plan
+    exit_gate:
+      required_artifacts:
+        - plan/doc.md
+    steps:
+      - id: s1
+        title: Step 1
+        skill: skills/foo.md
+"""
+        spec, warnings = parse_pipeline_yaml_with_warnings(yml)
+        self.assertEqual(spec.phase_ids(), ["plan"])
+        joined = "\n".join(warnings)
+        self.assertIn("extra_top", joined)
+        self.assertIn("required_files", joined)
+        self.assertIn("Did you mean 'skills'?", joined)
