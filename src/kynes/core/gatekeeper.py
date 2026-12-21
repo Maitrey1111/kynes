@@ -120,7 +120,7 @@ def validate_schema_file(file_path: Path, rule: SchemaRule) -> tuple[bool, str]:
     return True, f"Markdown structure valid for '{rule.path}'."
 
 
-# INFO: Evaluate entry gate prerequisites (required inputs present and non-empty).
+# INFO: Evaluate entry gate prerequisites (required_files present and non-empty).
 def evaluate_entry_gate(
     *,
     target: str,
@@ -128,20 +128,20 @@ def evaluate_entry_gate(
     docs_root: Path,
     docs_display_prefix: str = "",
 ) -> tuple[bool, list[GateVerdict]]:
-    if not gate.required_inputs:
+    if not gate.required_files:
         return True, [
             GateVerdict(
                 gate_type="entry",
                 target=target,
-                check_name="required_inputs",
+                check_name="required_files",
                 passed=True,
                 exit_code=0,
-                message="No prerequisite input files required.",
+                message="No prerequisite files required.",
             )
         ]
 
     missing: list[str] = []
-    for item in gate.required_inputs:
+    for item in gate.required_files:
         candidate = docs_root / item.path
         shown_path = f"{docs_display_prefix}{item.path}" if docs_display_prefix else item.path
         desc = f" ({item.description})" if item.description else ""
@@ -154,20 +154,20 @@ def evaluate_entry_gate(
     verdict = GateVerdict(
         gate_type="entry",
         target=target,
-        check_name="required_inputs",
+        check_name="required_files",
         passed=passed,
         exit_code=0 if passed else 1,
         message=(
-            "All prerequisite input files are present."
+            "All prerequisite files are present."
             if passed
-            else f"Missing {len(missing)} prerequisite input(s)."
+            else f"Missing {len(missing)} prerequisite file(s)."
         ),
         missing_items=missing,
     )
     return passed, [verdict]
 
 
-# INFO: Evaluate exit gate deliverables, schemas, and deterministic verify_scripts.
+# INFO: Evaluate exit gate required_files, schemas, and deterministic scripts.
 def evaluate_exit_gate(
     *,
     target: str,
@@ -179,29 +179,30 @@ def evaluate_exit_gate(
 ) -> tuple[bool, list[GateVerdict]]:
     verdicts: list[GateVerdict] = []
 
-    missing_artifacts: list[str] = []
-    for rel in gate.required_artifacts:
+    missing_files: list[str] = []
+    for item in gate.required_files:
+        rel = item.path
         candidate = docs_root / rel
         shown = f"{docs_display_prefix}{rel}" if docs_display_prefix else rel
         if not candidate.is_file():
-            missing_artifacts.append(f"{shown} (missing)")
+            missing_files.append(f"{shown} (missing)")
         elif candidate.stat().st_size == 0:
-            missing_artifacts.append(f"{shown} (empty)")
+            missing_files.append(f"{shown} (empty)")
 
-    art_ok = len(missing_artifacts) == 0
+    art_ok = len(missing_files) == 0
     verdicts.append(
         GateVerdict(
             gate_type="exit",
             target=target,
-            check_name="required_artifacts",
+            check_name="required_files",
             passed=art_ok,
             exit_code=0 if art_ok else 1,
             message=(
-                "All required deliverable artifacts exist and are non-empty."
+                "All required files exist and are non-empty."
                 if art_ok
-                else f"Missing or empty deliverable(s): {', '.join(missing_artifacts)}"
+                else f"Missing or empty file(s): {', '.join(missing_files)}"
             ),
-            missing_items=missing_artifacts,
+            missing_items=missing_files,
         )
     )
 
@@ -220,7 +221,7 @@ def evaluate_exit_gate(
         )
 
     if run_scripts:
-        for script in gate.verify_scripts:
+        for script in gate.scripts:
             code, output = run_shell_command(script, repo_root)
             passed = code == 0
             verdicts.append(
@@ -238,15 +239,15 @@ def evaluate_exit_gate(
                     output_tail="" if passed else output,
                 )
             )
-    elif gate.verify_scripts:
+    elif gate.scripts:
         verdicts.append(
             GateVerdict(
                 gate_type="exit",
                 target=target,
-                check_name="verify_scripts",
+                check_name="scripts",
                 passed=True,
                 exit_code=0,
-                message=f"{len(gate.verify_scripts)} verification script(s) configured (runs on exit/approve).",
+                message=f"{len(gate.scripts)} script(s) configured (runs on exit/approve).",
             )
         )
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any, Callable
 
-from kynes.constants import DEFAULT_DOCS_DIR, HANDOFF_FILE, INPUTS_DIR, PIPELINE_FILE
+from kynes.constants import AGENTS_DIR, DEFAULT_DOCS_DIR, HANDOFF_FILE, INPUTS_DIR, PIPELINE_FILE, SKILLS_DIR
 from kynes.core.gatekeeper import GateVerdict, evaluate_entry_gate, evaluate_exit_gate
 from kynes.core.pipeline import (
     PhaseSpec,
@@ -14,6 +15,7 @@ from kynes.core.pipeline import (
     default_pipeline_yaml,
     diff_pipelines,
     parse_pipeline_yaml,
+    parse_pipeline_yaml_with_warnings,
 )
 from kynes.core.utils import (
     canonical_json_bytes,
@@ -79,27 +81,27 @@ class KynesEngine:
         clean_docs = safe_rel_path(docs_dir)
 
         store.wf_dir.mkdir(parents=True, exist_ok=True)
+        (store.wf_dir / AGENTS_DIR).mkdir(parents=True, exist_ok=True)
+        (store.wf_dir / SKILLS_DIR).mkdir(parents=True, exist_ok=True)
         store.pipeline_file.write_bytes(raw_pipeline.replace("\r\n", "\n").encode("utf-8"))
         docs_path = store.docs_root(clean_docs)
         docs_path.mkdir(parents=True, exist_ok=True)
         (docs_path / INPUTS_DIR).mkdir(parents=True, exist_ok=True)
 
-        store.save_config({"docs_dir": clean_docs})
         ensure_gitignore_entry(resolved_root)
         kroot.write_current(wf_name)
 
         p_hash = cls._hash_pipeline_text(raw_pipeline)
         first_phase = spec.phases[0]
         (docs_path / first_phase.id).mkdir(parents=True, exist_ok=True)
-        state = cls._build_initial_state(wf_name, spec, p_hash, raw_pipeline.replace("\r\n", "\n"))
+        state = cls._build_initial_state(
+            wf_name, spec, p_hash, raw_pipeline.replace("\r\n", "\n"), docs_dir=clean_docs
+        )
         state["phases"][first_phase.id]["status"] = "in_progress"
         state["phases"][first_phase.id]["entered_at"] = utc_now_iso()
         store.save_work_state(state)
 
         active_ctx = {
-            "workflow": wf_name,
-            "phase": first_phase.id,
-            "step": first_phase.steps[0].id if first_phase.steps else "",
             "decisions": [],
             "open_questions": [],
             "notes": [],
@@ -114,7 +116,7 @@ class KynesEngine:
             docs_display_prefix=store.docs_display_prefix(clean_docs),
         )
         hook_ok, hook_verdicts = run_pre_hooks(
-            hooks=first_phase.entry_gate.pre_hooks,
+            hooks=first_phase.entry_gate.scripts,
             target=first_phase.id,
             phase_id=first_phase.id,
             workflow_name=wf_name,
@@ -154,6 +156,8 @@ class KynesEngine:
         spec: PipelineSpec,
         pipeline_hash: str,
         pipeline_yaml: str,
+        *,
+        docs_dir: str = DEFAULT_DOCS_DIR,
     ) -> dict[str, Any]:
         phases_state: dict[str, Any] = {}
         for phase in spec.phases:
@@ -171,6 +175,7 @@ class KynesEngine:
             }
         return {
             "workflow": workflow,
+            "docs_dir": docs_dir,
             "active_phase": spec.phases[0].id,
             "pipeline_complete": False,
             "head_checkpoint": None,
@@ -185,16 +190,21 @@ class KynesEngine:
     def _hash_pipeline_text(raw_text: str) -> str:
         return sha256_bytes(raw_text.replace("\r\n", "\n").encode("utf-8"))
 
-    # INFO: Load active config, state, and parsed PipelineSpec, enforcing fixed-pipeline guard.
+    # INFO: Load active config, state, and parsed PipelineSpec, falling back to last valid pipeline if live edit is invalid.
     def _load_checked(self) -> tuple[dict[str, Any], dict[str, Any], PipelineSpec]:
-        config = self.store.load_config()
         state = self.store.load_work_state()
+        config = {"docs_dir": state.get("docs_dir", DEFAULT_DOCS_DIR)}
         live_raw = self.store.pipeline_file.read_text(encoding="utf-8")
         live_hash = self._hash_pipeline_text(live_raw)
         applied_hash = state.get("last_applied_pipeline_hash", "")
         if live_hash != applied_hash:
             old_spec = parse_pipeline_yaml(state["applied_pipeline_yaml"])
-            new_spec = parse_pipeline_yaml(live_raw)
+            try:
+                new_spec = parse_pipeline_yaml(live_raw)
+            except ValidationError:
+                # Keep using the previous valid applied pipeline until the user fixes pipeline.yml.
+                self._refresh_staleness(config, state, old_spec)
+                return config, state, old_spec
             diff_info = diff_pipelines(old_spec, new_spec)
             raise PipelineChangedError(
                 "pipeline.yml was modified outside kynes. Run 'kynes pipeline apply' to resolve.",
@@ -239,8 +249,7 @@ class KynesEngine:
         state: dict[str, Any],
         verdicts: list[GateVerdict],
     ) -> dict[str, Any]:
-        config = self.store.load_config()
-        docs_dir = config["docs_dir"]
+        docs_dir = state.get("docs_dir", DEFAULT_DOCS_DIR)
         files = self.store.snapshot_working_files(docs_dir)
         active_ctx = self.store.load_active_context()
 
@@ -374,6 +383,18 @@ class KynesEngine:
             "pipeline_complete": bool(ws.get("pipeline_complete", False)),
         }
 
+    # INFO: Validate live pipeline.yml strictly and return any non-blocking warnings.
+    def pipeline_validate(self) -> dict[str, Any]:
+        live_raw = self.store.pipeline_file.read_text(encoding="utf-8")
+        spec, warnings = parse_pipeline_yaml_with_warnings(live_raw)
+        return {
+            "workflow": self.store.name,
+            "pipeline_file": f".kynes/workflows/{self.store.name}/{PIPELINE_FILE}",
+            "valid": True,
+            "phases": spec.phase_ids(),
+            "warnings": warnings,
+        }
+
     # INFO: Compare live pipeline.yml against the last applied pipeline snapshot.
     def pipeline_diff(self) -> dict[str, Any]:
         state = self.store.load_work_state()
@@ -385,7 +406,7 @@ class KynesEngine:
         diff["pipeline_file"] = f".kynes/workflows/{self.store.name}/{PIPELINE_FILE}"
         return diff
 
-    # INFO: Resolve and apply an edited pipeline.yml using follow, keep, or map strategy.
+    # INFO: Resolve and apply an edited pipeline.yml using reset, revert, overlap, or refresh strategy.
     def pipeline_apply(
         self,
         *,
@@ -396,39 +417,101 @@ class KynesEngine:
         live_raw = self.store.pipeline_file.read_text(encoding="utf-8")
         live_hash = self._hash_pipeline_text(live_raw)
         if live_hash == state.get("last_applied_pipeline_hash"):
-            return {"workflow": self.store.name, "changed": False, "strategy": "none"}
+            _, warnings = parse_pipeline_yaml_with_warnings(live_raw)
+            return {
+                "workflow": self.store.name,
+                "changed": False,
+                "strategy": "none",
+                "removed_phase_folders": [],
+                "warnings": warnings,
+            }
 
+        # Always validate live pipeline.yml strictly before applying (including 'revert').
         old_spec = parse_pipeline_yaml(state["applied_pipeline_yaml"])
-        new_spec = parse_pipeline_yaml(live_raw)
+        new_spec, warnings = parse_pipeline_yaml_with_warnings(live_raw)
         diff_info = diff_pipelines(old_spec, new_spec)
 
+        valid_strategies = ("reset", "revert", "overlap", "refresh")
         chosen = strategy
         if chosen is None:
             if choose_fn is None:
                 raise PipelineChangedError(
-                    "Choose a strategy with --strategy follow|keep|map in non-interactive mode.",
+                    "Choose a strategy with --strategy reset|revert|overlap|refresh in non-interactive mode.",
                     details={"workflow": self.store.name, "pipeline_diff": diff_info},
                 )
             chosen = choose_fn(diff_info)
         chosen = chosen.strip().lower()
-        if chosen not in ("follow", "keep", "map"):
-            raise ValidationError(f"Invalid strategy '{chosen}'. Use follow, keep, or map.")
+        if chosen not in valid_strategies:
+            raise ValidationError(
+                f"Invalid strategy '{chosen}'. Use reset, revert, overlap, or refresh."
+            )
 
-        if chosen == "keep":
+        # Validate strategy compatibility with actual phase diff.
+        if chosen == "refresh" and (diff_info["added_phases"] or diff_info["removed_phases"]):
+            alt = "overlap" if diff_info["overlapping_phases"] else "reset"
+            raise ValidationError(
+                f"Strategy 'refresh' requires the same phase IDs, but phases were added/removed "
+                f"(+{diff_info['added_phases']} -{diff_info['removed_phases']}). Use '{alt}' instead."
+            )
+        if chosen == "overlap" and not diff_info["overlapping_phases"]:
+            raise ValidationError(
+                "Strategy 'overlap' requires at least one common phase ID between the old and new pipeline. "
+                "Use 'reset' instead."
+            )
+
+        if chosen == "revert":
             self.store.pipeline_file.write_bytes(state["applied_pipeline_yaml"].encode("utf-8"))
-            return {"workflow": self.store.name, "changed": True, "strategy": "keep"}
+            return {
+                "workflow": self.store.name,
+                "changed": True,
+                "strategy": "revert",
+                "removed_phase_folders": [],
+                "warnings": warnings,
+            }
 
         old_phases = state["phases"]
-        new_state = self._build_initial_state(self.store.name, new_spec, live_hash, live_raw)
+        docs_dir = state.get("docs_dir", DEFAULT_DOCS_DIR)
+        docs_root = self.store.docs_root(docs_dir)
+
+        # Determine which folders will be removed so we can snapshot uncheckpointed edits first.
+        new_ids = set(new_spec.phase_ids())
+        if chosen == "reset":
+            folders_to_remove = [pid for pid in old_spec.phase_ids() if (docs_root / pid).is_dir()]
+        elif chosen == "overlap":
+            folders_to_remove = [
+                pid for pid in old_spec.phase_ids() if pid not in new_ids and (docs_root / pid).is_dir()
+            ]
+        else:
+            folders_to_remove = []
+
+        if folders_to_remove:
+            self._record_checkpoint(
+                event="pipeline_apply_snapshot",
+                phase_id=state["active_phase"],
+                step_id=None,
+                message=f"Pre-apply snapshot before pipeline apply (strategy={chosen})",
+                state=state,
+                verdicts=[],
+            )
+
+        new_state = self._build_initial_state(
+            self.store.name,
+            new_spec,
+            live_hash,
+            live_raw,
+            docs_dir=docs_dir,
+        )
         new_state["checkpoint_seq"] = state.get("checkpoint_seq", 0)
         new_state["head_checkpoint"] = state.get("head_checkpoint")
 
         active_phase = state["active_phase"]
-        if chosen == "map":
+        notice = ""
+        if chosen == "overlap":
             for phase in new_spec.phases:
                 if phase.id in old_phases:
                     old_p = old_phases[phase.id]
                     new_state["phases"][phase.id]["status"] = old_p["status"]
+                    new_state["phases"][phase.id]["stale"] = bool(old_p.get("stale", False))
                     new_state["phases"][phase.id]["entered_at"] = old_p.get("entered_at")
                     new_state["phases"][phase.id]["completed_at"] = old_p.get("completed_at")
                     new_state["phases"][phase.id]["handoff_file"] = old_p.get("handoff_file")
@@ -437,25 +520,42 @@ class KynesEngine:
                         if step.id in old_p.get("steps", {}):
                             new_state["phases"][phase.id]["steps"][step.id] = old_p["steps"][step.id]
             target_phase = active_phase if new_spec.get_phase(active_phase) else new_spec.phases[0].id
+        elif chosen == "refresh":
+            for phase in new_spec.phases:
+                old_p = old_phases[phase.id]
+                new_state["phases"][phase.id]["status"] = old_p["status"]
+                new_state["phases"][phase.id]["stale"] = old_p["status"] != "not_started"
+                new_state["phases"][phase.id]["entered_at"] = old_p.get("entered_at")
+                new_state["phases"][phase.id]["completed_at"] = old_p.get("completed_at")
+                new_state["phases"][phase.id]["handoff_file"] = old_p.get("handoff_file")
+                new_state["phases"][phase.id]["artifact_hashes"] = old_p.get("artifact_hashes", {})
+                for step in phase.steps:
+                    if step.id in old_p.get("steps", {}):
+                        new_state["phases"][phase.id]["steps"][step.id] = old_p["steps"][step.id]
+            target_phase = active_phase
+            notice = (
+                "Pipeline refreshed. Existing started/completed phases are marked STALE — "
+                "please re-approve all phases again."
+            )
         else:
-            # 'follow': continue if active phase still exists, else reset cursor to first phase.
-            if new_spec.get_phase(active_phase):
-                for phase in new_spec.phases:
-                    if phase.id in old_phases and phase.id != active_phase and old_phases[phase.id]["status"] == "completed":
-                        new_state["phases"][phase.id] = old_phases[phase.id]
-                old_cur = old_phases.get(active_phase, {})
-                new_state["phases"][active_phase]["status"] = "in_progress"
-                for step in new_spec.get_phase(active_phase).steps:
-                    if step.id in old_cur.get("steps", {}):
-                        new_state["phases"][active_phase]["steps"][step.id] = old_cur["steps"][step.id]
-                target_phase = active_phase
-            else:
-                target_phase = new_spec.phases[0].id
+            # 'reset': reset to an init-like state for the new pipeline.
+            target_phase = new_spec.phases[0].id
+            (docs_root / target_phase).mkdir(parents=True, exist_ok=True)
+            self.store.save_active_context(
+                {"decisions": [], "open_questions": [], "notes": []}
+            )
 
         new_state["active_phase"] = target_phase
         if new_state["phases"][target_phase]["status"] == "not_started":
             new_state["phases"][target_phase]["status"] = "in_progress"
             new_state["phases"][target_phase]["entered_at"] = utc_now_iso()
+
+        removed_folders: list[str] = []
+        for pid in folders_to_remove:
+            candidate = docs_root / pid
+            if candidate.is_dir():
+                shutil.rmtree(candidate)
+                removed_folders.append(pid)
 
         self.store.save_work_state(new_state)
         cp = self._record_checkpoint(
@@ -466,13 +566,18 @@ class KynesEngine:
             state=new_state,
             verdicts=[],
         )
-        return {
+        result: dict[str, Any] = {
             "workflow": self.store.name,
             "changed": True,
             "strategy": chosen,
             "active_phase": target_phase,
             "checkpoint_id": cp["id"],
+            "removed_phase_folders": removed_folders,
+            "warnings": warnings,
         }
+        if notice:
+            result["notice"] = notice
+        return result
 
     # INFO: Return rich status summary for active workflow, phase, steps, inputs, and gates.
     def status(self) -> dict[str, Any]:
@@ -509,6 +614,24 @@ class KynesEngine:
                     "notes": st.get("notes", []),
                 }
             )
+        phases_out = []
+        phases_completed = 0
+        for p in spec.phases:
+            ps = state["phases"][p.id]
+            if ps["status"] == "completed":
+                phases_completed += 1
+            done = sum(1 for s in ps["steps"].values() if s["status"] in ("completed", "skipped"))
+            phases_out.append(
+                {
+                    "id": p.id,
+                    "title": p.title,
+                    "active": p.id == phase.id,
+                    "status": ps["status"],
+                    "stale": bool(ps.get("stale", False)),
+                    "steps_done": done,
+                    "steps_total": len(p.steps),
+                }
+            )
         return {
             "workflow": self.store.name,
             "pipeline_file": f".kynes/workflows/{self.store.name}/{PIPELINE_FILE}",
@@ -517,6 +640,9 @@ class KynesEngine:
             "phase_status": p_state["status"],
             "stale": bool(p_state.get("stale", False)),
             "pipeline_complete": bool(state.get("pipeline_complete", False)),
+            "phases_completed": phases_completed,
+            "phases_total": len(spec.phases),
+            "phases": phases_out,
             "head_checkpoint": state.get("head_checkpoint"),
             "missing_inputs": [] if entry_ok else entry_verdicts[0].missing_items,
             "entry_gate": [v.to_dict() for v in entry_verdicts],
@@ -583,7 +709,7 @@ class KynesEngine:
 
         allowed_inputs: list[dict[str, Any]] = []
         seen_paths: set[str] = set()
-        for inp in (*phase.entry_gate.required_inputs, *entry_gate.required_inputs):
+        for inp in (*phase.entry_gate.required_files, *entry_gate.required_files):
             if inp.path in seen_paths:
                 continue
             seen_paths.add(inp.path)
@@ -611,12 +737,27 @@ class KynesEngine:
         step_payload = None
         if current_step is not None:
             st_state = p_state["steps"][current_step.id]
+            wf_prefix = f".kynes/workflows/{self.store.name}/"
             step_payload = {
                 "id": current_step.id,
                 "title": current_step.title,
                 "status": st_state["status"],
                 "instructions": current_step.instructions or phase.instructions,
-                "required_artifacts": [f"{prefix}{a}" for a in current_step.exit_gate.required_artifacts],
+                "agents": [
+                    {
+                        "path": f"{wf_prefix}{p}",
+                        "exists": (self.store.wf_dir / p).is_file(),
+                    }
+                    for p in current_step.agents
+                ],
+                "skills": [
+                    {
+                        "path": f"{wf_prefix}{p}",
+                        "exists": (self.store.wf_dir / p).is_file(),
+                    }
+                    for p in current_step.skills
+                ],
+                "required_files": [f"{prefix}{f.path}" for f in current_step.exit_gate.required_files],
                 "notes": st_state.get("notes", []),
             }
 
@@ -668,11 +809,30 @@ class KynesEngine:
             **self._working_diff(config["docs_dir"], state),
         }
 
-    # INFO: Return checkpoint timeline or inspect a single checkpoint with file changes.
-    def history(self, checkpoint_id: str | None = None, *, limit: int = 20) -> dict[str, Any]:
+    # INFO: Return checkpoint timeline (newest first, paged) or inspect a single checkpoint.
+    def history(
+        self,
+        checkpoint_id: str | None = None,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
         if checkpoint_id is None:
             entries = list(reversed(self.store.read_history()))
-            return {"workflow": self.store.name, "entries": entries[:limit]}
+            total = len(entries)
+            start = max(0, offset)
+            if limit <= 0:
+                page = entries[start:]
+            else:
+                page = entries[start : start + limit]
+            return {
+                "workflow": self.store.name,
+                "entries": page,
+                "total": total,
+                "offset": start,
+                "limit": limit,
+                "has_more": start + len(page) < total,
+            }
 
         cp = self.store.read_checkpoint(checkpoint_id)
         parent_files: dict[str, str] = {}
@@ -699,9 +859,18 @@ class KynesEngine:
             },
         }
 
-    # INFO: Return raw CLI command audit entries for the active workflow.
-    def audit(self, *, limit: int = 50) -> dict[str, Any]:
-        return {"workflow": self.store.name, "events": self.store.read_audit(limit=limit)}
+    # INFO: Return raw CLI command audit entries (newest first, paged) for the active workflow.
+    def audit(self, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        start = max(0, offset)
+        events, total = self.store.read_audit(limit=limit, offset=start)
+        return {
+            "workflow": self.store.name,
+            "events": events,
+            "total": total,
+            "offset": start,
+            "limit": limit,
+            "has_more": start + len(events) < total,
+        }
 
     # INFO: Append one raw CLI invocation record to audit.jsonl.
     def record_audit(self, command: str, ok: bool, summary: str = "") -> None:
@@ -711,7 +880,6 @@ class KynesEngine:
 
     # INFO: Non-destructively rewind deliverables, state, and working memory without overwriting pipeline.yml.
     def rollback(self, checkpoint_id: str) -> dict[str, Any]:
-        config = self.store.load_config()
         state = self.store.load_work_state()
         head_id = state.get("head_checkpoint")
         if head_id:
@@ -723,13 +891,22 @@ class KynesEngine:
             raise ValidationError(f"Already at checkpoint '{target_cp['id']}'.")
 
         restored_state = dict(target_cp["work_state"])
+        docs_dir = restored_state.get("docs_dir", state.get("docs_dir", DEFAULT_DOCS_DIR))
+        restored_state["docs_dir"] = docs_dir
         restored_state["checkpoint_seq"] = state.get("checkpoint_seq", 0)
         restored_state["head_checkpoint"] = head_id
         # Keep target pipeline_hash as applied hash so if live pipeline.yml differs, user is notified on next run.
         restored_state["last_applied_pipeline_hash"] = target_cp["pipeline_hash"]
 
-        self.store.restore_working_files(config["docs_dir"], target_cp.get("files", {}))
-        self.store.save_active_context(target_cp.get("active_context", {}))
+        self.store.restore_working_files(docs_dir, target_cp.get("files", {}))
+        raw_ctx = target_cp.get("active_context", {})
+        self.store.save_active_context(
+            {
+                "decisions": raw_ctx.get("decisions", []),
+                "open_questions": raw_ctx.get("open_questions", []),
+                "notes": raw_ctx.get("notes", []),
+            }
+        )
         self.store.save_work_state(restored_state)
 
         cp = self._record_checkpoint(
@@ -818,10 +995,6 @@ class KynesEngine:
         prev_phase = state["active_phase"]
         state["active_phase"] = target.id
         state["pipeline_complete"] = False
-        ctx = self.store.load_active_context()
-        ctx["phase"] = target.id
-        ctx["step"] = target.steps[0].id if target.steps else ""
-        self.store.save_active_context(ctx)
         self.store.save_work_state(state)
         cp = self._record_checkpoint(
             event="phase_switch",
@@ -893,9 +1066,9 @@ class KynesEngine:
             raise GateBlockedError(f"Phase approval for '{phase.id}' was declined.")
 
         # Seal phase and step deliverables deterministically into kynes-written handoff.json.
-        sealed_rels = list(phase.exit_gate.required_artifacts)
+        sealed_rels = [f.path for f in phase.exit_gate.required_files]
         for step in phase.steps:
-            sealed_rels.extend(step.exit_gate.required_artifacts)
+            sealed_rels.extend(f.path for f in step.exit_gate.required_files)
         artifact_hashes = {
             rel: sha256_file(docs_root / rel)
             for rel in dict.fromkeys(sealed_rels)
@@ -932,16 +1105,12 @@ class KynesEngine:
             state["phases"][next_ph.id]["status"] = "in_progress"
             state["phases"][next_ph.id]["stale"] = False
             state["phases"][next_ph.id]["entered_at"] = state["phases"][next_ph.id]["entered_at"] or utc_now_iso()
-            ctx = self.store.load_active_context()
-            ctx["phase"] = next_ph.id
-            ctx["step"] = next_ph.steps[0].id if next_ph.steps else ""
-            self.store.save_active_context(ctx)
 
             entry_ok, entry_verdicts = evaluate_entry_gate(
                 target=next_ph.id, gate=next_ph.entry_gate, docs_root=docs_root, docs_display_prefix=prefix
             )
             hook_ok, hook_verdicts = run_pre_hooks(
-                hooks=next_ph.entry_gate.pre_hooks,
+                hooks=next_ph.entry_gate.scripts,
                 target=next_ph.id,
                 phase_id=next_ph.id,
                 workflow_name=self.store.name,
@@ -1024,15 +1193,24 @@ class KynesEngine:
             "status": st["status"],
             "required": step.required,
             "instructions": step.instructions or phase.instructions,
-            "required_inputs": [
+            "agents": [
+                {"path": f".kynes/workflows/{self.store.name}/{p}", "exists": (self.store.wf_dir / p).is_file()}
+                for p in step.agents
+            ],
+            "skills": [
+                {"path": f".kynes/workflows/{self.store.name}/{p}", "exists": (self.store.wf_dir / p).is_file()}
+                for p in step.skills
+            ],
+            "entry_required_files": [
                 {"path": f"{prefix}{i.path}", "exists": (docs_root / i.path).is_file(), "description": i.description}
-                for i in step.entry_gate.required_inputs
+                for i in step.entry_gate.required_files
             ],
-            "required_artifacts": [
-                {"path": f"{prefix}{a}", "exists": (docs_root / a).is_file()}
-                for a in step.exit_gate.required_artifacts
+            "exit_required_files": [
+                {"path": f"{prefix}{a.path}", "exists": (docs_root / a.path).is_file(), "description": a.description}
+                for a in step.exit_gate.required_files
             ],
-            "verify_scripts": list(step.exit_gate.verify_scripts),
+            "entry_scripts": list(step.entry_gate.scripts),
+            "exit_scripts": list(step.exit_gate.scripts),
             "notes": st.get("notes", []),
         }
 
@@ -1042,10 +1220,6 @@ class KynesEngine:
         phase, step = self._resolve_step(spec, state["active_phase"], step_ref)
         verdicts = self._run_step_entry(config, state, phase, step)
         state["phases"][phase.id]["steps"][step.id]["status"] = "in_progress"
-        ctx = self.store.load_active_context()
-        ctx["phase"] = phase.id
-        ctx["step"] = step.id
-        self.store.save_active_context(ctx)
         self.store.save_work_state(state)
         cp = self._record_checkpoint(
             event="step_enter",
@@ -1088,7 +1262,7 @@ class KynesEngine:
             )
 
         hook_ok, hook_verdicts = run_pre_hooks(
-            hooks=step.entry_gate.pre_hooks,
+            hooks=step.entry_gate.scripts,
             target=target,
             phase_id=phase.id,
             workflow_name=self.store.name,
@@ -1196,28 +1370,3 @@ class KynesEngine:
         ctx.setdefault("notes", []).append({"step": f"{phase.id}/{step.id}", **entry})
         self.store.save_active_context(ctx)
         return {"workflow": self.store.name, "phase": phase.id, "step": step.id, "note": entry}
-
-    # INFO: Return all workflow configuration settings.
-    def config_list(self) -> dict[str, Any]:
-        return {"workflow": self.store.name, "config": self.store.load_config()}
-
-    # INFO: Read one workflow configuration key.
-    def config_get(self, key: str) -> dict[str, Any]:
-        cfg = self.store.load_config()
-        if key not in cfg:
-            raise ValidationError(f"Unknown configuration key '{key}'.")
-        return {"workflow": self.store.name, "key": key, "value": cfg[key]}
-
-    # INFO: Update a workflow configuration key, auto-migrating docs_dir files if changed.
-    def config_set(self, key: str, value: str) -> dict[str, Any]:
-        cfg = self.store.load_config()
-        moved_files: list[str] = []
-        if key == "docs_dir":
-            clean_new = safe_rel_path(value)
-            old_dir = cfg.get("docs_dir", DEFAULT_DOCS_DIR)
-            moved_files = self.store.migrate_docs_dir(old_dir, clean_new)
-            cfg["docs_dir"] = clean_new
-        else:
-            cfg[key] = value
-        self.store.save_config(cfg)
-        return {"workflow": self.store.name, "key": key, "value": cfg[key], "moved_files": moved_files}

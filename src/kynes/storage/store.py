@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +11,10 @@ import yaml
 
 from kynes.constants import (
     ACTIVE_CONTEXT_FILE,
+    AGENTS_DIR,
     AUDIT_FILE,
     BLOBS_DIR,
     CHECKPOINTS_DIR,
-    CONFIG_FILE,
     CURRENT_FILE,
     DEFAULT_DOCS_DIR,
     HANDOFF_FILE,
@@ -24,6 +23,7 @@ from kynes.constants import (
     INPUTS_DIR,
     OBJECTS_DIR,
     PIPELINE_FILE,
+    SKILLS_DIR,
     WORK_STATE_FILE,
     WORKFLOWS_DIR,
 )
@@ -35,11 +35,12 @@ INTERNAL_WORKFLOW_ENTRIES = frozenset(
     {
         PIPELINE_FILE,
         WORK_STATE_FILE,
-        CONFIG_FILE,
         ACTIVE_CONTEXT_FILE,
         OBJECTS_DIR,
         HISTORY_FILE,
         AUDIT_FILE,
+        AGENTS_DIR,
+        SKILLS_DIR,
     }
 )
 
@@ -134,11 +135,6 @@ class WorkflowStore:
         return self.wf_dir / WORK_STATE_FILE
 
     @property
-    # INFO: Return path to workflow's `config.yaml`.
-    def config_file(self) -> Path:
-        return self.wf_dir / CONFIG_FILE
-
-    @property
     # INFO: Return path to workflow's `active-context.yaml`.
     def active_context_file(self) -> Path:
         return self.wf_dir / ACTIVE_CONTEXT_FILE
@@ -163,13 +159,12 @@ class WorkflowStore:
     def audit_file(self) -> Path:
         return self.wf_dir / AUDIT_FILE
 
-    # INFO: Validate that this workflow directory contains valid pipeline.yml and state.
+    # INFO: Validate that this workflow directory contains pipeline.yml and WORK_STATE.yaml.
     def ensure_valid(self) -> None:
         if not self.wf_dir.is_dir():
             raise WorkflowNotFoundError(f"Workflow '{self.name}' does not exist.")
         if not self.pipeline_file.is_file():
             raise ValidationError(f"Workflow '{self.name}' is missing '{PIPELINE_FILE}'.")
-        parse_pipeline_yaml(self.pipeline_file.read_text(encoding="utf-8"))
         if not self.work_state_file.is_file():
             raise ValidationError(f"Workflow '{self.name}' is missing '{WORK_STATE_FILE}'.")
 
@@ -187,23 +182,6 @@ class WorkflowStore:
             return f"{HIDDEN_DIR_NAME}/{WORKFLOWS_DIR}/{self.name}/"
         return f"{clean}/"
 
-    # INFO: Load `config.yaml` dictionary with defaults applied.
-    def load_config(self) -> dict[str, Any]:
-        if not self.config_file.is_file():
-            return {"docs_dir": DEFAULT_DOCS_DIR}
-        data = yaml.safe_load(self.config_file.read_text(encoding="utf-8")) or {}
-        if "docs_dir" not in data:
-            data["docs_dir"] = DEFAULT_DOCS_DIR
-        return data
-
-    # INFO: Persist `config.yaml` dictionary cleanly.
-    def save_config(self, config: dict[str, Any]) -> None:
-        self.wf_dir.mkdir(parents=True, exist_ok=True)
-        self.config_file.write_text(
-            yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
-
     # INFO: Load `WORK_STATE.yaml` dictionary.
     def load_work_state(self) -> dict[str, Any]:
         return yaml.safe_load(self.work_state_file.read_text(encoding="utf-8")) or {}
@@ -219,7 +197,7 @@ class WorkflowStore:
     # INFO: Load portable `active-context.yaml` working memory.
     def load_active_context(self) -> dict[str, Any]:
         if not self.active_context_file.is_file():
-            return {"phase": "", "step": "", "decisions": [], "open_questions": [], "notes": []}
+            return {"decisions": [], "open_questions": [], "notes": []}
         return yaml.safe_load(self.active_context_file.read_text(encoding="utf-8")) or {}
 
     # INFO: Persist portable `active-context.yaml` working memory.
@@ -338,16 +316,21 @@ class WorkflowStore:
         with self.audit_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    # INFO: Read raw CLI command records from audit.jsonl.
-    def read_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+    # INFO: Read raw CLI command records from audit.jsonl (newest first with offset/limit).
+    def read_audit(self, limit: int = 50, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
         if not self.audit_file.is_file():
-            return []
+            return [], 0
         rows = [
             json.loads(line)
             for line in self.audit_file.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        return rows[-limit:] if limit > 0 else rows
+        newest_first = list(reversed(rows))
+        total = len(newest_first)
+        start = max(0, offset)
+        if limit <= 0:
+            return newest_first[start:], total
+        return newest_first[start : start + limit], total
 
     # INFO: Write deterministic handoff.json inside the sealed phase directory.
     def write_handoff(self, docs_dir: str, phase_id: str, payload: dict[str, Any]) -> Path:
@@ -356,23 +339,6 @@ class WorkflowStore:
         dest = phase_dir / HANDOFF_FILE
         dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return dest
-
-    # INFO: Migrate deliverables and inputs from old docs_dir to new docs_dir safely.
-    def migrate_docs_dir(self, old_docs_dir: str, new_docs_dir: str) -> list[str]:
-        old_root = self.docs_root(old_docs_dir)
-        new_root = self.docs_root(new_docs_dir)
-        if old_root.resolve() == new_root.resolve():
-            return []
-        new_root.mkdir(parents=True, exist_ok=True)
-        moved: list[str] = []
-        for rel in sorted(self.collect_working_files(old_docs_dir)):
-            src = old_root / rel
-            dst = new_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
-            moved.append(rel)
-        (new_root / INPUTS_DIR).mkdir(parents=True, exist_ok=True)
-        return moved
 
 
 # INFO: Ensure `.kynes/` is listed in `.gitignore` when inside a Git repository.

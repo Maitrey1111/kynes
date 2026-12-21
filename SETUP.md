@@ -36,8 +36,11 @@ kynes init my-feature
 ```
 This creates a single gitignored `.kynes/` folder containing `.kynes/workflows/my-feature/` with:
 - `pipeline.yml` — the default 2-phase pipeline (`plan` → `build`)
+- `agents/` and `skills/` — folders for optional step-level agent and skill files
 - `inputs/` — folder for prerequisite documents (e.g., Business Domain Doc, PRD)
 - Automatic ledger & working memory tracking
+
+*(Pass `--docs-dir <path>` to `kynes init` if you want deliverables and `inputs/` stored in a different directory.)*
 
 ### Step 2 — Add any prerequisite files
 If your `pipeline.yml` requires a business doc or spec before starting, place it in:
@@ -51,7 +54,7 @@ If something is missing, `kynes` will remind you of the exact file path needed.
 kynes status
 kynes next
 ```
-*(AI coding agents run `kynes next --json` to get only the active phase/step instructions and required files.)*
+*(AI coding agents run `kynes next --json` to get only the active phase/step instructions, `agents`/`skills` files, and required files.)*
 
 ### Step 4 — Complete a step
 ```bash
@@ -72,10 +75,14 @@ kynes phase approve
 ## 4. Customizing Your Pipeline (`pipeline.yml`)
 
 1. Open `.kynes/workflows/<workflow>/pipeline.yml`.
-2. Add or edit phases, steps, AI instructions, `entry_gate` inputs, or `verify_scripts`.
-3. Apply your changes:
+2. Add or edit phases, steps, AI instructions, step-level `agents`/`skills`, `required_files` (in `entry_gate` or `exit_gate`), or `scripts` (runnable shell commands, or `scan` in `entry_gate`).
+3. Validate your changes (reports all issues with YAML fix suggestions and unknown-key warnings):
    ```bash
-   kynes pipeline apply
+   kynes pipeline validate
+   ```
+4. Apply your changes with a strategy (`reset`, `revert`, `overlap`, or `refresh`). If `pipeline.yml` is invalid, `kynes` blocks `apply` and keeps using the previous valid pipeline until you fix it:
+   ```bash
+   kynes pipeline apply --strategy overlap
    ```
 
 ---
